@@ -13,8 +13,6 @@ An end-to-end Android application that classifies incoming SMS messages as spam 
 - ✅ **Complete:** Privacy-first database schema with user consent system
 - ✅ **Complete:** Docker containerization + Docker Compose local orchestration
 - ✅ **Complete:** Railway deployment (FastAPI + PostgreSQL)
-- 🔲 **Planned:** Android app (Kotlin + Jetpack Compose)
-- 🔲 **Planned:** Google Play Store submission
 
 ---
 
