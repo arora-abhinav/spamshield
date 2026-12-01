@@ -148,8 +148,8 @@ SpamShield uses **JWT-based anonymous device authentication** — no username or
 
 **Auth (no token required)**
 ```
-POST /register          — generate device ID, return access + refresh tokens
-POST /refresh           — exchange refresh token for new token pair
+GET  /register          — generate device ID, return access + refresh tokens
+GET  /refresh           — exchange refresh token for new token pair
 ```
 
 **Predictions (access token required)**
@@ -174,6 +174,34 @@ GET /health             — server status and model load check
 ```
 
 ---
+
+## Redis: retraining queue + semantic cache
+
+Requires **Redis 8** (or Redis Stack): the semantic cache uses the built-in search module. Everything degrades
+gracefully without it: no `REDIS_URL` → messages are stored synchronously and the classifier handles every request.
+
+**Retraining ingest queue** (`ingest_queue.py`, `worker.py`)
+- `/feedback` records the label immediately. If the user opted in and marked the message spam, the text is
+  `LPUSH`ed onto `retrain:ingest` instead of being written inline.
+- `worker.py` (run as a separate process) pops with `BLMOVE` into `retrain:processing`, writes the message to
+  `feedback.message`, then removes it. Jobs left in `processing` by a crash are requeued on startup; after 5
+  failures a job goes to `retrain:dead` **without** its text.
+- The worker re-checks consent when it writes: a message queued before an opt-out or a `/delete_stored_spam`
+  call is dropped, never stored (`consent.opted_in_at`, `consent.data_deleted_at`).
+
+**Semantic cache** (`semantic_cache.py`, `seed_semantic_cache.py`)
+- Each entry is a Redis hash `semcache:<model_version>:<sha256 of normalized text>` holding the text, its
+  `all-MiniLM-L6-v2` embedding (384-d float32), classification, confidence, model version and source.
+- Index `idx:semcache`: HNSW, cosine distance, plus a `model_version` tag so a new model never serves answers
+  cached for an older one.
+- `/predict` and `/predict-multiple`: exact key match first (no embedding), then KNN-1 over HNSW; the cached
+  answer is used only when similarity (1 − cosine distance) ≥ 0.95. Responses include `Source`
+  (`semantic_cache` or `model`) and `Model Version`.
+- Seeded only with known spam that the v1 model also labels spam; user messages are never written to the cache.
+
+```bash
+REDIS_URL=redis://... python seed_semantic_cache.py --csv "../ml/Data Sets /final_balanced.csv" --limit 500
+```
 
 ## Infrastructure
 
@@ -229,7 +257,7 @@ docker compose up --build
 - Test set (97 messages) is too small for statistically significant accuracy claims — cross-validation on full dataset is planned
 - Synthetic training data may not fully capture real-world Indian SMS spam patterns
 - Jio/Airtel transactional messages occasionally misclassified as spam (false positives)
-- No rate limiting implemented yet
+- Rate limits are per device via slowapi; they only persist across deploys when `REDIS_URL` is set
 - No model versioning or automated retraining pipeline
 
 ---
