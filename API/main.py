@@ -1,10 +1,10 @@
-from fastapi import FastAPI, Body, Path, Request, status, Depends
+from fastapi import FastAPI, Body, Path, Request, status, Depends, HTTPException
 from pydantic import BaseModel
 import classifier_model
 from datetime import datetime
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from typing import Optional
+from typing import Optional, Literal
 import os
 import auth
 from rate_limiter import limiter
@@ -29,7 +29,7 @@ app = FastAPI()
 #For reporting misclassified messages
 class FeedbackMessage(BaseModel):
     prediction_id: int
-    actual: str
+    actual: Literal["spam", "ham"]
     #We do NOT want to store missclassified
     message: Optional[str] = None
 
@@ -37,6 +37,7 @@ class FeedbackMessage(BaseModel):
 #Used to include the authorization functions that are now in a separate file
 app.include_router(auth.router)
 
+#Middleware: Sits between the Router and the user (Changes headers, authentications, checks for valid requests)
 app.add_middleware(
     CORSMiddleware,
     allow_origins = ['*'],
@@ -50,10 +51,13 @@ app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 #New endpoint to allow users to opt into sharing spam messages or not (no need to store ham messages
 #unless specified)
 @app.post("/allow_messages/{opt_in}")
-# @limiter.limit("10/hour")
+@limiter.limit("10/hour")
 def allow_message_tracking(request: Request, opt_in:bool, device_id = Depends(auth.verify_token("access"))):
     with engine.connect() as connection:
-        connection.execute(text("INSERT INTO consent(opt_in, device_id) VALUES(:opt_in, :device_id)"), 
+        #One consent row per device (UNIQUE constraint) — update it instead of piling up new rows
+        #One consent row per device (UNIQUE constraint) — update it instead of piling up new rows
+        connection.execute(text("""INSERT INTO consent(opt_in, device_id) VALUES(:opt_in, :device_id)
+        ON CONFLICT (device_id) DO UPDATE SET opt_in = EXCLUDED.opt_in"""), 
         {
             "device_id": device_id,
             "opt_in": opt_in
@@ -62,7 +66,7 @@ def allow_message_tracking(request: Request, opt_in:bool, device_id = Depends(au
         return {"Opted in": opt_in}
 
 @app.delete("/opt_out")
-# @limiter.limit("5/hour")
+@limiter.limit("5/hour")
 def opt_out_message_tracking(request: Request, device_id = Depends(auth.verify_token("access"))):
     with engine.connect() as connection:
         consent_status = connection.execute(text("""SELECT opt_in FROM consent WHERE 
@@ -80,7 +84,7 @@ def opt_out_message_tracking(request: Request, device_id = Depends(auth.verify_t
 
 #Separate endpoint that allows users to delete stored spam data
 @app.delete("/delete_stored_spam")
-# @limiter.limit("5/hour")
+@limiter.limit("5/hour")
 def delete_spam(request: Request, device_id = Depends(auth.verify_token("access"))):
     row_count = 0
     with engine.connect() as connection:
@@ -99,7 +103,7 @@ def delete_spam(request: Request, device_id = Depends(auth.verify_token("access"
 
 #HTTP endpoint to make a single prediction
 @app.post("/predict")
-# @limiter.limit("60/hour")
+@limiter.limit("60/hour")
 def predict_one(request: Request, message:str = Body(description="Single message as input into the model. Prediction will be ham or spam. Useful for new incoming messages"), device_id = Depends(auth.verify_token("access"))):
     with engine.connect() as connection:
         data = classifier_model.predict_one(message)
@@ -124,10 +128,13 @@ def predict_one(request: Request, message:str = Body(description="Single message
         }
     #This will also return an HTTP exception automatically from the classifier_model.py script
 
+#The app sends at most 100 inbox messages; anything far above that is abuse
+MAX_BATCH_SIZE = 500
+
 #HTTP endpoint to make a bulk prediction -> This is only done once
 @app.post("/predict-multiple")
-# @limiter.limit("1/day")
-def predict_multiple(request: Request, messages:list[str] = Body(description="Multiple messages as an array input into the model. Predictions will be ham or spam, returned in the same order of messages. Useful for predicting previous messages"), device_id = Depends(auth.verify_token("access"))):
+@limiter.limit("1/day")
+def predict_multiple(request: Request, messages:list[str] = Body(max_length=MAX_BATCH_SIZE, description="Multiple messages as an array input into the model. Predictions will be ham or spam, returned in the same order of messages. Useful for predicting previous messages"), device_id = Depends(auth.verify_token("access"))):
     with engine.connect() as connection:
         #Same logic as predict_one but just in a loop. Instead of calling predict_one endpoint multiple times, 
         #just call the predict_one function in the classifier model multiple times through just one API call.
@@ -147,7 +154,8 @@ def predict_multiple(request: Request, messages:list[str] = Body(description="Mu
             }).scalar()
             result["Prediction ID"] = prediction_id
             results.append(result)
-            connection.commit()
+        #One commit for the whole batch instead of one per message
+        connection.commit()
         
 
         return {"Batch Predictions": results}
@@ -157,39 +165,43 @@ def predict_multiple(request: Request, messages:list[str] = Body(description="Mu
 
 #Just to see if the server is up and running
 @app.get("/health")
-# @limiter.limit("60/hour")
+@limiter.limit("60/hour")
 def health(request: Request):
     return {"status": "ok", "model_loaded": classifier_model.data is not None}
 
 #A feedback endpoint: users report misclassified predictions here, associated with the device 
 @app.post("/feedback")
-# @limiter.limit("20/hour")
+@limiter.limit("20/hour")
 def give_feedback(request: Request, feedback: FeedbackMessage, device_id = Depends(auth.verify_token("access"))):
     with engine.connect() as connection:
-        consented = connection.execute(text("SELECT opt_in FROM consent WHERE :device_id = device_id"), {
+        #A device may only give feedback on its own predictions
+        owns_prediction = connection.execute(text("""SELECT 1 FROM prediction
+        WHERE id = :prediction_id AND device_id = :device_id"""), {
+            "prediction_id": feedback.prediction_id,
+            "device_id": device_id
+        }).scalar()
+        if not owns_prediction:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Prediction not found")
+
+        consented = connection.execute(text("SELECT opt_in FROM consent WHERE device_id = :device_id"), {
             "device_id":device_id
         }).scalar()
 
-        if not consented:
-            connection.execute((text("""
-            INSERT INTO feedback(prediction_id, actual) VALUES(:prediction_id, :actual)""")), {
-                "prediction_id": feedback.prediction_id,
-                "actual": feedback.actual
-            })
-        else:
-            #Don't need to check for ham or spam since sending the message will be handled by the request body
-            #(Now feedback.message is optional)
-            connection.execute((text("""
-            INSERT INTO feedback(message, prediction_id, actual) VALUES(:message, :prediction_id, :actual)""")), {
-                "prediction_id": feedback.prediction_id,
-                "actual": feedback.actual,
-                "message": feedback.message
-            })
+        #Privacy rule enforced server-side: message text is only kept if the user opted in
+        #AND the message is actually spam. Anything else is dropped even if the client sent it
+        message = feedback.message if (consented and feedback.actual == "spam") else None
+
+        connection.execute((text("""
+        INSERT INTO feedback(message, prediction_id, actual) VALUES(:message, :prediction_id, :actual)""")), {
+            "prediction_id": feedback.prediction_id,
+            "actual": feedback.actual,
+            "message": message
+        })
         connection.commit()
         return {"Feedback": "Feedback received, we apologise for the inconvenience"}
 
 @app.get("/predictions_today/{today}")
-# @limiter.limit("30/hour")
+@limiter.limit("30/hour")
 #Obtains predictions for either today or previous days
 #Query parameter required determining if previous predictions should be returned or just today's
 def get_predictions(request: Request, today: bool = Path(description="A boolean flag to retrieve today's predictions or previous predictions"), device_id = Depends(auth.verify_token("access"))):
@@ -232,53 +244,32 @@ def get_predictions(request: Request, today: bool = Path(description="A boolean 
         return {"Predictions": results}    
 
 @app.get("/statistics")
-# @limiter.limit("30/hour")
+@limiter.limit("30/hour")
 def statistics(request: Request, device_id = Depends(auth.verify_token("access"))):
     with engine.connect() as connection:
-        spam_count = connection.execute(text("""SELECT COUNT(*) FROM prediction WHERE 
-        classification = :classification AND device_id = :device_id"""), 
-        {
-            "classification": "spam",
-            "device_id" : device_id
-        }).scalar()
-        ham_count = connection.execute(text("""SELECT COUNT(*) FROM prediction WHERE 
-        classification = :classification AND device_id = :device_id"""), 
-        {
-            "classification": "ham",
-            "device_id" : device_id
-        }).scalar()
+        #All per-device counts and averages in a single pass over the device's predictions
+        #DATE_TRUNC('week', CURRENT_DATE) is the week's Monday, DATE_TRUNC('month', ...) the 1st of the month
+        totals = connection.execute(text("""
+        SELECT
+            COUNT(*) FILTER (WHERE classification = 'spam') AS spam_count,
+            COUNT(*) FILTER (WHERE classification = 'ham') AS ham_count,
+            COUNT(*) FILTER (WHERE classification = 'spam' AND DATE("timestamp") = CURRENT_DATE) AS today_spam_count,
+            COUNT(*) FILTER (WHERE classification = 'spam' AND DATE("timestamp") >= DATE_TRUNC('week', CURRENT_DATE)) AS week_spam_count,
+            COUNT(*) FILTER (WHERE classification = 'spam' AND DATE("timestamp") >= DATE_TRUNC('month', CURRENT_DATE)) AS month_spam_count,
+            AVG(confidence) AS avg_confidence_all,
+            AVG(confidence) FILTER (WHERE classification = 'spam') AS avg_confidence_spam
+        FROM prediction WHERE device_id = :device_id
+        """), {"device_id": device_id}).one()
+
+        spam_count = totals.spam_count
+        ham_count = totals.ham_count
         total_messages = ham_count + spam_count
         spam_percentage = (spam_count/total_messages) * 100 if total_messages > 0 else 0
-
-        #Obtains the number of spam today
-        today_spam_count = connection.execute(text("""SELECT COUNT(*) FROM prediction 
-        WHERE DATE(timestamp) = CURRENT_DATE AND device_id = :device_id 
-        AND classification = :classification"""), 
-        {
-            "device_id": device_id,
-            "classification": "spam"
-
-        }).scalar()
-
-        #Obtains the number of spam this week
-        week_spam_count = connection.execute(text("""SELECT COUNT(*) FROM prediction 
-        WHERE DATE("timestamp") >= DATE_TRUNC('week', CURRENT_DATE) AND device_id = :device_id 
-        AND classification = :classification"""), #DATE_TRUNC('week', CURRENT_DATE) is the week's Monday date
-        {
-            "device_id": device_id,
-            "classification": "spam"
-
-        }).scalar()
-
-        #Obtains the number of spam this month
-        month_spam_count = connection.execute(text("""SELECT COUNT(*) FROM prediction 
-        WHERE DATE(timestamp) >= DATE_TRUNC('month', CURRENT_DATE) AND device_id = :device_id 
-        AND classification = :classification"""), #DATE_TRUNC('month', CURRENT_DATE) is the month's beginning day
-        {
-            "device_id": device_id,
-            "classification": "spam"
-
-        }).scalar()
+        today_spam_count = totals.today_spam_count
+        week_spam_count = totals.week_spam_count
+        month_spam_count = totals.month_spam_count
+        avg_confidence_all = totals.avg_confidence_all
+        avg_confidence_spam = totals.avg_confidence_spam
 
         #Will be used in bar chart showing the spam distribution per day for the week
         weekly_spam_distribution = connection.execute(text("""
@@ -301,22 +292,6 @@ def statistics(request: Request, device_id = Depends(auth.verify_token("access")
                 "Date": str(row.Date)
                 }
             )
-
-        #Obtaining average confidence score across all predictions 
-        avg_confidence_all = connection.execute(text("""
-        SELECT AVG(confidence) FROM prediction WHERE device_id = :device_id"""),
-        {
-            "device_id": device_id
-        }).scalar()
-
-        #This is the average confidence score specifically for spam texts
-        avg_confidence_spam = connection.execute((text("""
-        SELECT AVG(confidence) FROM prediction WHERE classification = :classification
-        AND device_id = :device_id""")),
-        {
-            "device_id": device_id,
-            "classification": "spam"
-        }).scalar()
 
         #Retrieves the number of feedback given per week
         num_feedback_given = connection.execute((text("""
