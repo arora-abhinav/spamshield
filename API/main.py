@@ -5,8 +5,12 @@ from datetime import datetime
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from typing import Optional, Literal
+from contextlib import asynccontextmanager
 import os
+import threading
 import auth
+import ingest_queue
+import semantic_cache
 from rate_limiter import limiter
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
@@ -25,7 +29,13 @@ connection_string = os.getenv("CONNECTION_STRING") or os.getenv("DATABASE_URL")
 
 
 
-app = FastAPI()
+@asynccontextmanager
+async def lifespan(app):
+    #Load the embedding model in the background so startup (and Railway's health check) isn't blocked
+    threading.Thread(target=semantic_cache.warm_up, daemon=True).start()
+    yield
+
+app = FastAPI(lifespan=lifespan)
 #For reporting misclassified messages
 class FeedbackMessage(BaseModel):
     prediction_id: int
@@ -55,9 +65,13 @@ app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 def allow_message_tracking(request: Request, opt_in:bool, device_id = Depends(auth.verify_token("access"))):
     with engine.connect() as connection:
         #One consent row per device (UNIQUE constraint) — update it instead of piling up new rows
-        #One consent row per device (UNIQUE constraint) — update it instead of piling up new rows
-        connection.execute(text("""INSERT INTO consent(opt_in, device_id) VALUES(:opt_in, :device_id)
-        ON CONFLICT (device_id) DO UPDATE SET opt_in = EXCLUDED.opt_in"""), 
+        #opted_in_at marks the start of the current opt-in period; only feedback given after it may be stored
+        connection.execute(text("""INSERT INTO consent(opt_in, device_id, opted_in_at)
+        VALUES(:opt_in, :device_id, CASE WHEN :opt_in THEN CURRENT_TIMESTAMP END)
+        ON CONFLICT (device_id) DO UPDATE SET
+            opt_in = EXCLUDED.opt_in,
+            opted_in_at = CASE WHEN EXCLUDED.opt_in AND NOT consent.opt_in THEN CURRENT_TIMESTAMP
+                               ELSE consent.opted_in_at END"""), 
         {
             "device_id": device_id,
             "opt_in": opt_in
@@ -95,18 +109,37 @@ def delete_spam(request: Request, device_id = Depends(auth.verify_token("access"
             AND message IS NOT NULL"""), {"device_id": device_id})
         #Only spam messages are stored on the user's consent so message has to be not null
         row_count = result.rowcount
+        #Messages still waiting in the Redis ingest queue were given before this moment;
+        #the worker checks this marker and drops them instead of storing them
+        connection.execute(text("""UPDATE consent SET data_deleted_at = CURRENT_TIMESTAMP
+            WHERE device_id = :device_id"""), {"device_id": device_id})
         connection.commit()
 
     if row_count > 0:
         return {"Result": "Deleted stored spam data."}
     return {"Result": "No data to delete"}
 
+#Semantic cache first (near-duplicates of known spam, same model version), classifier for the rest.
+#Returns one result dict per message, in order
+def classify(messages):
+    cached = semantic_cache.lookup_many(messages)
+    results = []
+    for message, hit in zip(messages, cached):
+        if hit is not None:
+            results.append({**hit, "Source": "semantic_cache"})
+        else:
+            result = classifier_model.predict_one(message)
+            result["Model Version"] = classifier_model.MODEL_VERSION
+            result["Source"] = "model"
+            results.append(result)
+    return results
+
 #HTTP endpoint to make a single prediction
 @app.post("/predict")
 @limiter.limit("60/hour")
 def predict_one(request: Request, message:str = Body(description="Single message as input into the model. Prediction will be ham or spam. Useful for new incoming messages"), device_id = Depends(auth.verify_token("access"))):
     with engine.connect() as connection:
-        data = classifier_model.predict_one(message)
+        data = classify([message])[0]
         prediction = data["Classification"]
         score = data["Confidence"]
         #Not using formatted strings to prevent sql injections (protection against malicious input)
@@ -124,7 +157,9 @@ def predict_one(request: Request, message:str = Body(description="Single message
             "Classification" : prediction,
             "Confidence": score,
             "Time": current_time,
-            "Prediction ID": prediction_id
+            "Prediction ID": prediction_id,
+            "Model Version": data["Model Version"],
+            "Source": data["Source"]
         }
     #This will also return an HTTP exception automatically from the classifier_model.py script
 
@@ -141,8 +176,7 @@ def predict_multiple(request: Request, messages:list[str] = Body(max_length=MAX_
         #This call will ONLY be made when the app is installed for the first time, and that's it. 
         results = []
         current_time = datetime.now()
-        for message in messages:
-            result = classifier_model.predict_one(message)
+        for result in classify(messages):
             #Adding current time since it wasn't natively returned
             result["Time"] = current_time
             prediction_id = connection.execute(text(""" 
@@ -189,15 +223,20 @@ def give_feedback(request: Request, feedback: FeedbackMessage, device_id = Depen
 
         #Privacy rule enforced server-side: message text is only kept if the user opted in
         #AND the message is actually spam. Anything else is dropped even if the client sent it
-        message = feedback.message if (consented and feedback.actual == "spam") else None
+        keep_message = bool(consented and feedback.actual == "spam" and feedback.message)
 
-        connection.execute((text("""
-        INSERT INTO feedback(message, prediction_id, actual) VALUES(:message, :prediction_id, :actual)""")), {
+        #The label is recorded right away; the message text (if kept) goes through the retraining queue
+        feedback_id = connection.execute((text("""
+        INSERT INTO feedback(prediction_id, actual) VALUES(:prediction_id, :actual) RETURNING id""")), {
             "prediction_id": feedback.prediction_id,
-            "actual": feedback.actual,
-            "message": message
-        })
+            "actual": feedback.actual
+        }).scalar()
         connection.commit()
+
+        if keep_message and not ingest_queue.enqueue(feedback_id, feedback.message, classifier_model.MODEL_VERSION):
+            #No Redis (local dev / outage): store directly, with the same consent checks the worker applies
+            ingest_queue.store_message(connection, feedback_id, feedback.message)
+            connection.commit()
         return {"Feedback": "Feedback received, we apologise for the inconvenience"}
 
 @app.get("/predictions_today/{today}")

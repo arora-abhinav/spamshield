@@ -28,8 +28,23 @@ services:
       - ./API/schema.pgsql:/docker-entrypoint-initdb.d/schema.sql
       - postgres_data:/var/lib/postgresql/data
 
+  #Retraining ingest worker: same image as the API, different command
+  worker:
+    build: ./API
+    command: ["python", "worker.py"]
+    env_file:
+      - .env
+    environment:
+      REDIS_URL: redis://redis:6379/0
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  #Redis 8 ships the search module needed for the semantic cache's HNSW vector index
   redis:
-    image: redis:7-alpine
+    image: redis:8
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
