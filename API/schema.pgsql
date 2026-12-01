@@ -22,14 +22,19 @@ CREATE TABLE IF NOT EXISTS feedback(
 --Table for checking if user consent allows us to store messages for spam retraining and prediction
 CREATE TABLE IF NOT EXISTS consent(
     id SERIAL PRIMARY KEY,
-    device_id TEXT NOT NULL,
+    device_id TEXT NOT NULL UNIQUE,
     opt_in BOOLEAN DEFAULT FALSE
 );
 
---Table for storing refresh tokens
+--Table for storing refresh tokens (refresh_token holds a SHA-256 hex hash, never the raw token)
 CREATE TABLE IF NOT EXISTS device_refresh_token(
     id SERIAL PRIMARY KEY,
     device_id TEXT NOT NULL,
     refresh_token TEXT NOT NULL,
     "timestamp" TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
+
+--Indexes for the per-device queries in main.py
+CREATE INDEX IF NOT EXISTS idx_prediction_device_timestamp ON prediction(device_id, "timestamp");
+CREATE INDEX IF NOT EXISTS idx_feedback_prediction_id ON feedback(prediction_id);
+CREATE INDEX IF NOT EXISTS idx_device_refresh_token_device_id ON device_refresh_token(device_id);
