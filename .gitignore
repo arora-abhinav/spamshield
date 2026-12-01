@@ -3,3 +3,10 @@ __pycache__/
 *.pyc
 .DS_Store
 .env
+
+# Local Python virtualenv created in the repo root
+bin/
+lib/
+include/
+pyvenv.cfg
+.pytest_cache/
