@@ -9,3 +9,5 @@ python-dotenv==1.2.2
 slowapi==0.1.9
 limits==5.8.0
 pydantic==2.13.4
+redis==5.2.1
+

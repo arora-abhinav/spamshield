@@ -2,6 +2,7 @@ from fastapi import Request
 from slowapi.util import get_remote_address
 from slowapi import Limiter
 from jose import jwt
+import os
 
 import auth
 
@@ -22,4 +23,9 @@ def get_device_header(request: Request):
 
 
 #limiter wil be imported into both auth.py and main.py
-limiter = Limiter(key_func=get_device_header)
+#With REDIS_URL set, counters live in Redis so they survive redeploys and are shared across replicas.
+#Without it (local dev, tests) they fall back to in-process memory.
+#in_memory_fallback_enabled: if Redis goes down, count in memory until it's back instead of failing requests
+limiter = Limiter(key_func=get_device_header,
+                  storage_uri=os.getenv("REDIS_URL", "memory://"),
+                  in_memory_fallback_enabled=True)
