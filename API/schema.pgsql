@@ -23,7 +23,11 @@ CREATE TABLE IF NOT EXISTS feedback(
 CREATE TABLE IF NOT EXISTS consent(
     id SERIAL PRIMARY KEY,
     device_id TEXT NOT NULL UNIQUE,
-    opt_in BOOLEAN DEFAULT FALSE
+    opt_in BOOLEAN DEFAULT FALSE,
+    --Start of the current opt-in period: only feedback given after this may have its message stored
+    opted_in_at TIMESTAMP,
+    --Last /delete_stored_spam call: queued messages from before this are dropped by the worker
+    data_deleted_at TIMESTAMP
 );
 
 --Table for storing refresh tokens (refresh_token holds a SHA-256 hex hash, never the raw token)
