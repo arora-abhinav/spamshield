@@ -5,6 +5,10 @@ from fastapi import HTTPException, status
 import os
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
+#Version tag for the model in model_params.json. Stored alongside semantic cache entries so a
+#retrained model never serves answers cached from an older one
+MODEL_VERSION = os.getenv("MODEL_VERSION", "v1")
+
 global data
 with open(os.path.join(BASE_DIR, "model_params.json")) as params:
     data = json.load(params)
